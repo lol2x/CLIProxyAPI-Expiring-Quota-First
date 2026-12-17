@@ -387,15 +387,13 @@ func (r *router) observe(rec pluginapi.UsageRecord) {
 		case w.full:
 			a.FullUntil, a.FullSince = w.reset, answeredAt(rec, now)
 		case a.FullUntil.IsZero():
-		// Once the marked reset has passed, a window with room is the new window.
-		case !now.Before(a.FullUntil):
-			a.FullUntil = time.Time{}
-		// Before that, only a served request from another window lifts the mark. A failed one proves nothing, however its reset differs: during a vendor incident Codex has reported weekly resets days apart within minutes to hours (openai/codex#23190).
-		// Same-window successes do not count by this rule, since a long request started before the limit was hit can finish after it; an hour covers the drift of Codex's relative resets. The next rule takes a same-window success only when it was sent after the mark.
-		case !rec.Failed && w.reset.Sub(a.FullUntil).Abs() > time.Hour:
-			a.FullUntil, a.FullSince = time.Time{}, time.Time{}
-		// A served request sent after the mark, whose window shows room, means the limit was lifted inside the same window, as when a plan's weekly limit is reset by hand: the reset time stays, so the rule above never fires.
-		case !rec.Failed && w.hasUsed && w.used < 1 && sentAfter(rec, a.FullSince):
+		// After the reset, a window with room is the new window. Before it, a served request
+		// can show another window (allow an hour for drift in Codex's relative resets).
+		// A failed request proves nothing: Codex has reported resets days apart during an incident (openai/codex#23190).
+		// Only Claude has shown a manual limit reset with the same window and lower utilization.
+		case !now.Before(a.FullUntil),
+			!rec.Failed && w.reset.Sub(a.FullUntil).Abs() > time.Hour,
+			w.claude && !rec.Failed && w.hasUsed && w.used < 1 && sentAfter(rec, a.FullSince):
 			a.FullUntil, a.FullSince = time.Time{}, time.Time{}
 		}
 	}
@@ -448,6 +446,7 @@ func cloudflareChallenge(rec pluginapi.UsageRecord) bool {
 }
 
 type weekly struct {
+	claude  bool
 	reset   time.Time
 	used    float64
 	hasUsed bool
@@ -458,7 +457,7 @@ type weekly struct {
 func weeklyWindow(h map[string][]string, now time.Time) (weekly, bool) {
 	get := func(name string) string { return header(h, name) }
 	if reset, ok := unixHeader(get("Anthropic-Ratelimit-Unified-7d-Reset")); ok {
-		w := weekly{reset: reset}
+		w := weekly{reset: reset, claude: true}
 		if u, err := strconv.ParseFloat(get("Anthropic-Ratelimit-Unified-7d-Utilization"), 64); err == nil && u >= 0 {
 			w.used, w.hasUsed = min(u, 1), true
 		}
