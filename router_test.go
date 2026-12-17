@@ -125,7 +125,7 @@ func TestCodexWeeklyWindow(t *testing.T) {
 
 // codexWeekly sends the weekly window in the primary slot, the current layout; the older one put it in the secondary slot.
 func codexWeekly(r *router, id string, at time.Time, usedPercent string, failed bool) {
-	rec := pluginapi.UsageRecord{AuthID: id, Failed: failed, ResponseHeaders: map[string][]string{
+	rec := pluginapi.UsageRecord{AuthID: id, Failed: failed, RequestedAt: r.now(), ResponseHeaders: map[string][]string{
 		"X-Codex-Primary-Window-Minutes": {"10080"},
 		"X-Codex-Primary-Reset-At":       {strconv.FormatInt(at.Unix(), 10)},
 		"X-Codex-Primary-Used-Percent":   {usedPercent},
@@ -141,7 +141,8 @@ func TestUsedUpMarkOutlivesAResetThatJumps(t *testing.T) {
 	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	r := testRouter(t, &now)
 	codexWeekly(r, "a", now.Add(6*24*time.Hour), "5", false)
-	codexWeekly(r, "a", now.Add(2*24*time.Hour), "100", true)
+	reset := now.Add(2 * 24 * time.Hour)
+	codexWeekly(r, "a", reset, "100", true)
 	if s, _ := r.standing("a", "", true, now); s != unusable {
 		t.Fatalf("429 at 100%% left a %v", s)
 	}
@@ -149,7 +150,9 @@ func TestUsedUpMarkOutlivesAResetThatJumps(t *testing.T) {
 	if s, _ := r.standing("a", "", true, now); s != unusable {
 		t.Fatalf("a failed response with another reset lifted the mark: %v", s)
 	}
-	codexWeekly(r, "a", now.Add(2*24*time.Hour), "98", false)
+	// Even a request sent after the rejection cannot lift a Codex mark in the same window.
+	now = now.Add(time.Minute)
+	codexWeekly(r, "a", reset, "98", false)
 	if s, _ := r.standing("a", "", true, now); s != unusable {
 		t.Fatalf("a late success from the used-up window lifted the mark: %v", s)
 	}
@@ -311,6 +314,9 @@ func TestUsedUpAccountGetsNoNewSessionUntilANewWindowShows(t *testing.T) {
 	if s, _ := r.standing("a", "", true, now); s != ready {
 		t.Fatalf("new weekly window did not clear the mark: %v", s)
 	}
+	if a := r.st.Accounts["a"]; !a.FullUntil.IsZero() || !a.FullSince.IsZero() {
+		t.Fatalf("weekly rollover kept until %v since %v", a.FullUntil, a.FullSince)
+	}
 }
 
 // claudeWeeklyAt sends a Claude response with the shared weekly window, dispatched at sent.
@@ -334,10 +340,10 @@ func TestLimitLiftedInsideTheWindowClearsTheMark(t *testing.T) {
 	if s, _ := r.standing("a", "", true, now); s != unusable {
 		t.Fatalf("429 at 100%% left a %v", s)
 	}
-	// A request sent before the mark that finishes after it says nothing about the account now.
-	claudeWeeklyAt(r, "a", reset, "0.98", now.Add(-time.Minute), false)
+	// The second request starts halfway through the first and finishes after the 429.
+	claudeWeeklyAt(r, "a", reset, "0.98", now.Add(500*time.Millisecond), false)
 	if s, _ := r.standing("a", "", true, now); s != unusable {
-		t.Fatalf("an older request's late success lifted the mark: %v", s)
+		t.Fatalf("an overlapping request's late success lifted the mark: %v", s)
 	}
 	// Without a dispatch time a success cannot be placed after the mark.
 	claudeWeeklyAt(r, "a", reset, "0.01", time.Time{}, false)
@@ -374,9 +380,9 @@ func TestScopedMarkClearedByALaterRequestWithRoom(t *testing.T) {
 	if s, _ := r.standing("a", "claude-fable-5-1", true, now); s != unusable {
 		t.Fatalf("rejected bucket left a %v", s)
 	}
-	bucket("allowed", "0.66", now.Add(-time.Minute), false)
+	bucket("allowed", "0.66", now.Add(500*time.Millisecond), false)
 	if s, _ := r.standing("a", "claude-fable-5-1", true, now); s != unusable {
-		t.Fatalf("an older request's late success lifted the family mark: %v", s)
+		t.Fatalf("an overlapping request's late success lifted the family mark: %v", s)
 	}
 	r.observe(pluginapi.UsageRecord{AuthID: "a", Model: "claude-fable-5-1", RequestedAt: now.Add(time.Minute)})
 	if s, _ := r.standing("a", "claude-fable-5-1", true, now); s != unusable {
